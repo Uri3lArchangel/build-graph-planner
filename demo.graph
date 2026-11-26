@@ -1,0 +1,7 @@
+# A small mono-repo; line order does not change the plan.
+api: core schema | services/api/main.rs
+core: | core/lib.rs common/license.txt
+docs: | docs/index.md common/license.txt
+package: api web |
+schema: | db/schema.sql
+web: schema | web/index.ts

@@ -1,0 +1,17 @@
+[package]
+name = "build-graph-planner"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Deterministic parallel build waves with incremental invalidation"
+
+[lib]
+path = "graph.rs"
+
+[[bin]]
+name = "build-graph-planner"
+path = "main.rs"
+
+[[test]]
+name = "cli"
+path = "cli_tests.rs"

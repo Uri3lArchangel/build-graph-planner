@@ -1,0 +1,190 @@
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+static ID: AtomicUsize = AtomicUsize::new(0);
+
+struct Manifest(PathBuf);
+impl Manifest {
+    fn new(text: &str) -> Self {
+        let dir = env::temp_dir().join(format!(
+            "graph-plan-test-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.graph");
+        fs::write(&path, text).unwrap();
+        Self(path)
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_build-graph-planner"))
+            .arg(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+impl Drop for Manifest {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+fn expect_ok(result: Output, stdout: &str, stderr: &str) {
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(String::from_utf8(result.stdout).unwrap(), stdout);
+    assert_eq!(String::from_utf8(result.stderr).unwrap(), stderr);
+}
+
+fn expect_error(result: Output, expected: &str) {
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8(result.stderr).unwrap().contains(expected));
+}
+
+const SAMPLE: &str = include_str!("demo.graph");
+
+#[test]
+fn full_waves_ignore_manifest_order() {
+    let expected = "1\tcore\n1\tdocs\n1\tschema\n2\tapi\n2\tweb\n3\tpackage\n";
+    expect_ok(Manifest::new(SAMPLE).run(&["full"]), expected, "");
+    let reversed = SAMPLE.lines().rev().collect::<Vec<_>>().join("\n");
+    expect_ok(Manifest::new(&reversed).run(&["full"]), expected, "");
+}
+
+#[test]
+fn goal_uses_only_its_prerequisite_closure() {
+    expect_ok(
+        Manifest::new(SAMPLE).run(&["full", "--target", "web"]),
+        "1\tschema\n2\tweb\n",
+        "",
+    );
+}
+
+#[test]
+fn overlapping_goals_are_deduplicated() {
+    expect_ok(
+        Manifest::new(SAMPLE).run(&[
+            "full", "--target", "api", "--target", "web", "--target", "api",
+        ]),
+        "1\tcore\n1\tschema\n2\tapi\n2\tweb\n",
+        "",
+    );
+}
+
+#[test]
+fn incremental_does_not_rebuild_clean_sibling_prerequisites() {
+    expect_ok(Manifest::new(SAMPLE).run(&["changed","db/schema.sql"]),
+        "1\tschema\tinput:db/schema.sql\n2\tapi\tdependency:schema\n2\tweb\tdependency:schema\n3\tpackage\tdependency:api\n", "");
+}
+
+#[test]
+fn shared_owners_and_duplicate_inputs() {
+    expect_ok(Manifest::new(SAMPLE).run(&["changed","common/license.txt","common/license.txt","unknown"]),
+        "1\tcore\tinput:common/license.txt\n1\tdocs\tinput:common/license.txt\n2\tapi\tdependency:core\n3\tpackage\tdependency:api\n",
+        "untracked input: unknown\n");
+}
+
+#[test]
+fn outside_goal_is_not_untracked() {
+    expect_ok(
+        Manifest::new(SAMPLE).run(&["changed", "docs/index.md", "--target", "api"]),
+        "",
+        "",
+    );
+}
+
+#[test]
+fn empty_changes_are_not_full_build() {
+    expect_ok(Manifest::new(SAMPLE).run(&["changed"]), "", "");
+}
+
+#[test]
+fn shorter_invalidation_witness_wins_even_when_wave_is_later() {
+    let graph = Manifest::new("a: | a.txt\nb: a |\nc: b z |\nz: | z.txt");
+    expect_ok(
+        graph.run(&["changed", "z.txt", "a.txt"]),
+        "1\ta\tinput:a.txt\n1\tz\tinput:z.txt\n2\tb\tdependency:a\n3\tc\tdependency:z\n",
+        "",
+    );
+}
+
+#[test]
+fn rejects_closed_cycle_without_blocked_consumer_in_witness() {
+    let graph = Manifest::new("aa-blocked: x |\nx: y |\ny: x |\nindependent: |");
+    expect_error(
+        graph.run(&["full", "--target", "independent"]),
+        "dependency cycle: x -> y -> x",
+    );
+}
+
+#[test]
+fn rejects_self_edge() {
+    expect_error(
+        Manifest::new("loop: loop |").run(&["full"]),
+        "dependency cycle: loop -> loop",
+    );
+}
+
+#[test]
+fn rejects_bad_manifest_with_line_numbers() {
+    for (graph, error) in [
+        ("# comment\napi: nowhere |", "line 2: unknown dependency"),
+        ("x: |\nx: |", "line 2: duplicate target"),
+        ("x: | ../escape", "line 1: invalid or duplicate input"),
+        ("x: x x |", "line 1: invalid or duplicate dependency"),
+        ("x: | src/a src/a", "line 1: invalid or duplicate input"),
+        ("x: | |", "line 1: invalid or duplicate input"),
+        ("x:", "line 1: expected '|'"),
+    ] {
+        expect_error(Manifest::new(graph).run(&["full"]), error);
+    }
+}
+
+#[test]
+fn rejects_bad_cli_input() {
+    let graph = Manifest::new(SAMPLE);
+    expect_error(
+        graph.run(&["full", "--target", "UNKNOWN"]),
+        "unknown goal: UNKNOWN",
+    );
+    expect_error(
+        graph.run(&["full", "core/lib.rs"]),
+        "only accepted in changed mode",
+    );
+    expect_error(
+        graph.run(&["changed", "/absolute"]),
+        "invalid workspace-relative path",
+    );
+    expect_error(graph.run(&["changed", "--target"]), "--target needs a name");
+}
+
+#[test]
+fn double_dash_and_windows_manifest_line_endings() {
+    let graph = Manifest::new("foo: | -changes\r\n");
+    expect_ok(
+        graph.run(&["changed", "--", "-changes"]),
+        "1\tfoo\tinput:-changes\n",
+        "",
+    );
+}
+
+#[test]
+fn deep_chain_does_not_use_call_stack_recursion() {
+    let size = 20000;
+    let mut manifest = format!("t{size:05}: | root\n");
+    for i in (1..size).rev() {
+        use std::fmt::Write;
+        writeln!(manifest, "t{i:05}: t{:05} |", i + 1).unwrap();
+    }
+    let output = Manifest::new(&manifest).run(&["changed", "root", "--target", "t00001"]);
+    assert!(output.status.success());
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(out.lines().count(), size);
+    assert_eq!(out.lines().next(), Some("1\tt20000\tinput:root"));
+    assert_eq!(out.lines().last(), Some("20000\tt00001\tdependency:t00002"));
+}
