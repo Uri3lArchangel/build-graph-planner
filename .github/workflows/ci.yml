@@ -1,0 +1,19 @@
+name: Build graph verification
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: rustup component add rustfmt clippy --toolchain stable
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - run: cargo +stable test --locked --offline
+      - run: cargo +stable build --release --locked --offline
+      - run: python3 benchmark.py --width 50 --layers 40 --trials 1
