@@ -35,6 +35,19 @@ schema: | db/schema.sql
 - Output is `wave<TAB>target` in full mode; changed mode adds `<TAB>input:path` or `<TAB>dependency:target`. Waves are one-based and sorted lexically across each wave. Validation errors and malformed input exit with status 2; an untracked input is only a diagnostic.
 - The entire manifest is validated before planning. Cycles fail even outside the requested goal, with a deterministic closed path such as `schema -> types -> schema`, rather than a list of all blocked nodes.
 
+### Pipe a Git change list
+
+```sh
+git diff --name-only -z BASE HEAD | build-graph-planner demo.graph changed --stdin0 --target package
+```
+
+`--stdin0` is available in changed mode. It adds UTF-8, NUL-terminated paths from
+stdin to positional paths, avoiding shell word splitting and command-line size
+limits. An empty stream is valid. Invalid UTF-8, empty records, a missing final
+NUL, or paths outside the manifest's path grammar fail without emitting a partial
+plan. Rename-aware tooling should supply both old and new paths when both must
+invalidate targets.
+
 ## Design and trade-offs
 
 1. Intern target names in lexical order. Keep both prerequisite and consumer edges and an inverted path-to-owner index.

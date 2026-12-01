@@ -2,13 +2,13 @@ use build_graph_planner::{Changes, Graph, Reason};
 use std::{
     ffi::OsString,
     fs,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::PathBuf,
     process::ExitCode,
 };
 
 const USAGE: &str =
-    "Usage: build-graph-planner MANIFEST (full | changed) [--target NAME]... [--] [PATH...]";
+    "Usage: build-graph-planner MANIFEST (full | changed) [--target NAME]... [--stdin0] [--] [PATH...]";
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
@@ -26,6 +26,7 @@ fn run() -> Result<(), String> {
     let mut paths = Vec::new();
     let mut goals = Vec::new();
     let mut positional_only = false;
+    let mut stdin0 = false;
     fn utf8(raw: OsString) -> Result<String, String> {
         raw.into_string()
             .map_err(|_| "targets and change paths must be UTF-8".into())
@@ -34,6 +35,14 @@ fn run() -> Result<(), String> {
         let arg = utf8(raw)?;
         if !positional_only && arg == "--target" {
             goals.push(utf8(args.next().ok_or("--target needs a name")?)?);
+        } else if !positional_only && arg == "--stdin0" {
+            if !incremental {
+                return Err("--stdin0 is only accepted in changed mode".into());
+            }
+            if stdin0 {
+                return Err("--stdin0 can only be supplied once".into());
+            }
+            stdin0 = true;
         } else if !positional_only && arg == "--" {
             positional_only = true;
         } else if !positional_only && arg.starts_with('-') {
@@ -49,6 +58,23 @@ fn run() -> Result<(), String> {
     let source =
         fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
     let graph = Graph::parse(&source).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    if stdin0 {
+        let mut input = Vec::new();
+        io::stdin()
+            .lock()
+            .read_to_end(&mut input)
+            .map_err(|e| format!("cannot read changed paths from stdin: {e}"))?;
+        if !input.is_empty() {
+            let records = input
+                .strip_suffix(&[0])
+                .ok_or("--stdin0 expects NUL-terminated paths")?;
+            for record in records.split(|&byte| byte == 0) {
+                let path = std::str::from_utf8(record)
+                    .map_err(|_| "change paths from --stdin0 must be UTF-8")?;
+                paths.push(path.to_owned());
+            }
+        }
+    }
     let changes = if incremental {
         Changes::Changed(&paths)
     } else {

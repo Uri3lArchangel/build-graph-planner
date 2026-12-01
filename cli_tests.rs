@@ -1,7 +1,8 @@
 use std::{
     env, fs,
+    io::Write,
     path::PathBuf,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -26,6 +27,18 @@ impl Manifest {
             .args(args)
             .output()
             .unwrap()
+    }
+    fn run_stdin(&self, args: &[&str], bytes: &[u8]) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_build-graph-planner"))
+            .arg(&self.0)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
     }
 }
 impl Drop for Manifest {
@@ -187,4 +200,38 @@ fn deep_chain_does_not_use_call_stack_recursion() {
     assert_eq!(out.lines().count(), size);
     assert_eq!(out.lines().next(), Some("1\tt20000\tinput:root"));
     assert_eq!(out.lines().last(), Some("20000\tt00001\tdependency:t00002"));
+}
+
+#[test]
+fn nul_delimited_paths_match_positional_inputs() {
+    let manifest = Manifest::new(SAMPLE);
+    let expected = manifest.run(&["changed", "--target", "package", "db/schema.sql", "missing"]);
+    let result = manifest.run_stdin(
+        &["changed", "--stdin0", "--target", "package", "missing"],
+        b"db/schema.sql\0db/schema.sql\0",
+    );
+    assert!(result.status.success());
+    assert_eq!(result.stdout, expected.stdout);
+    assert_eq!(result.stderr, expected.stderr);
+}
+
+#[test]
+fn nul_stream_validation_is_atomic() {
+    let manifest = Manifest::new(SAMPLE);
+    expect_ok(manifest.run_stdin(&["changed", "--stdin0"], b""), "", "");
+    for (input, message) in [
+        (&b"db/schema.sql\0missing"[..], "NUL-terminated paths"),
+        (&b"db/schema.sql\0\xff\0"[..], "must be UTF-8"),
+        (&b"db/schema.sql\0\0"[..], "invalid workspace-relative path"),
+    ] {
+        expect_error(manifest.run_stdin(&["changed", "--stdin0"], input), message);
+    }
+    expect_error(
+        manifest.run(&["full", "--stdin0"]),
+        "only accepted in changed mode",
+    );
+    expect_error(
+        manifest.run(&["changed", "--stdin0", "--stdin0"]),
+        "supplied once",
+    );
 }
