@@ -235,3 +235,91 @@ fn nul_stream_validation_is_atomic() {
         "supplied once",
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn documented_git_command_plans_both_rename_paths_and_rejects_bad_revision() {
+    let graph = Manifest::new("old: | old.txt\nnew: | new.txt\npackage: old new |");
+    let repo = graph.0.parent().unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        result.stdout
+    };
+    git(&["init", "-q", "--template="]);
+    fs::write(repo.join("old.txt"), "same content\n").unwrap();
+    git(&["add", "old.txt"]);
+    let commit = |message| {
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        ]);
+    };
+    commit("old path");
+    git(&["mv", "old.txt", "new.txt"]);
+    commit("new path");
+    assert_eq!(
+        git(&[
+            "-c",
+            "diff.renames=true",
+            "diff",
+            "--name-only",
+            "-z",
+            "HEAD^",
+            "HEAD"
+        ]),
+        b"new.txt\0"
+    );
+
+    fs::copy(&graph.0, repo.join("demo.graph")).unwrap();
+    let example = include_str!("README.md")
+        .split_once("### Pipe a Git change list\n\n```sh\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_build-graph-planner"));
+    let path = env::join_paths(
+        std::iter::once(bin.parent().unwrap().to_path_buf())
+            .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |base| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(example.replace("BASE", base))
+            .current_dir(repo)
+            .env("PATH", &path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap()
+    };
+    expect_ok(
+        run("HEAD^"),
+        "1\tnew\tinput:new.txt\n1\told\tinput:old.txt\n2\tpackage\tdependency:new\n",
+        "",
+    );
+    expect_ok(run("HEAD"), "", "");
+    let bad = run("missing-revision");
+    assert!(!bad.status.success(), "{bad:?}");
+    assert!(bad.stdout.is_empty(), "{bad:?}");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("missing-revision"),
+        "{bad:?}"
+    );
+}

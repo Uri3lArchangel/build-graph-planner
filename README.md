@@ -38,15 +38,23 @@ schema: | db/schema.sql
 ### Pipe a Git change list
 
 ```sh
-git diff --name-only -z BASE HEAD | build-graph-planner demo.graph changed --stdin0 --target package
+(
+    changes=$(mktemp) || exit
+    trap 'rm -f -- "$changes"' EXIT
+    git diff --no-renames --name-only -z BASE HEAD -- >"$changes" &&
+        build-graph-planner demo.graph changed --stdin0 --target package <"$changes"
+)
 ```
 
 `--stdin0` is available in changed mode. It adds UTF-8, NUL-terminated paths from
 stdin to positional paths, avoiding shell word splitting and command-line size
 limits. An empty stream is valid. Invalid UTF-8, empty records, a missing final
 NUL, or paths outside the manifest's path grammar fail without emitting a partial
-plan. Rename-aware tooling should supply both old and new paths when both must
-invalidate targets.
+plan. Replace `BASE` and `HEAD` with the revisions you want to compare and run
+the example from the repository root in Bash. `--no-renames` reports a rename
+as a deletion and an addition, so consumers of both paths are invalidated. The
+temporary file and `&&` ensure planning starts only after Git succeeds: an
+invalid revision must not look like a successful empty plan.
 
 ## Design and trade-offs
 
@@ -67,4 +75,4 @@ cargo build --release --locked --offline
 python3 benchmark.py
 ```
 
-The integration suite spawns the real CLI and checks stdout, stderr and exit codes. Coverage includes a diamond, multiple overlapping goals, shared inputs, an irrelevant changed file, malformed manifests, cycle witnesses, and a 20,000-target chain. The benchmark generates a 100,000-target, 198,000-edge layered graph by default and verifies both result sizes. On a Linux x86-64 sandbox with Rust 1.100.0, end-to-end five-run medians were **202.1 ms full** (100,000 rows) and **185.7 ms changed** (5,050 rows). Both include parsing the whole manifest and capturing output; this synthetic result is not a general speedup claim.
+The integration suite spawns the real CLI and checks stdout, stderr and exit codes. On Linux it also runs the example above against a temporary repository (requires Bash and Git). Coverage includes a diamond, multiple overlapping goals, shared inputs, an irrelevant changed file, malformed manifests, cycle witnesses, and a 20,000-target chain. The benchmark generates a 100,000-target, 198,000-edge layered graph by default and verifies both result sizes. On a Linux x86-64 sandbox with Rust 1.100.0, end-to-end five-run medians were **202.1 ms full** (100,000 rows) and **185.7 ms changed** (5,050 rows). Both include parsing the whole manifest and capturing output; this synthetic result is not a general speedup claim.
