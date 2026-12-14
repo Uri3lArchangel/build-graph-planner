@@ -1,7 +1,8 @@
 use std::{
     env, fs,
+    io::Write,
     path::PathBuf,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -26,6 +27,18 @@ impl Manifest {
             .args(args)
             .output()
             .unwrap()
+    }
+    fn run_stdin(&self, args: &[&str], bytes: &[u8]) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_build-graph-planner"))
+            .arg(&self.0)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
     }
 }
 impl Drop for Manifest {
@@ -187,4 +200,126 @@ fn deep_chain_does_not_use_call_stack_recursion() {
     assert_eq!(out.lines().count(), size);
     assert_eq!(out.lines().next(), Some("1\tt20000\tinput:root"));
     assert_eq!(out.lines().last(), Some("20000\tt00001\tdependency:t00002"));
+}
+
+#[test]
+fn nul_delimited_paths_match_positional_inputs() {
+    let manifest = Manifest::new(SAMPLE);
+    let expected = manifest.run(&["changed", "--target", "package", "db/schema.sql", "missing"]);
+    let result = manifest.run_stdin(
+        &["changed", "--stdin0", "--target", "package", "missing"],
+        b"db/schema.sql\0db/schema.sql\0",
+    );
+    assert!(result.status.success());
+    assert_eq!(result.stdout, expected.stdout);
+    assert_eq!(result.stderr, expected.stderr);
+}
+
+#[test]
+fn nul_stream_validation_is_atomic() {
+    let manifest = Manifest::new(SAMPLE);
+    expect_ok(manifest.run_stdin(&["changed", "--stdin0"], b""), "", "");
+    for (input, message) in [
+        (&b"db/schema.sql\0missing"[..], "NUL-terminated paths"),
+        (&b"db/schema.sql\0\xff\0"[..], "must be UTF-8"),
+        (&b"db/schema.sql\0\0"[..], "invalid workspace-relative path"),
+    ] {
+        expect_error(manifest.run_stdin(&["changed", "--stdin0"], input), message);
+    }
+    expect_error(
+        manifest.run(&["full", "--stdin0"]),
+        "only accepted in changed mode",
+    );
+    expect_error(
+        manifest.run(&["changed", "--stdin0", "--stdin0"]),
+        "supplied once",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn documented_git_command_plans_both_rename_paths_and_rejects_bad_revision() {
+    let graph = Manifest::new("old: | old.txt\nnew: | new.txt\npackage: old new |");
+    let repo = graph.0.parent().unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        result.stdout
+    };
+    git(&["init", "-q", "--template="]);
+    fs::write(repo.join("old.txt"), "same content\n").unwrap();
+    git(&["add", "old.txt"]);
+    let commit = |message| {
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        ]);
+    };
+    commit("old path");
+    git(&["mv", "old.txt", "new.txt"]);
+    commit("new path");
+    assert_eq!(
+        git(&[
+            "-c",
+            "diff.renames=true",
+            "diff",
+            "--name-only",
+            "-z",
+            "HEAD^",
+            "HEAD"
+        ]),
+        b"new.txt\0"
+    );
+
+    fs::copy(&graph.0, repo.join("demo.graph")).unwrap();
+    let example = include_str!("README.md")
+        .split_once("### Pipe a Git change list\n\n```sh\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_build-graph-planner"));
+    let path = env::join_paths(
+        std::iter::once(bin.parent().unwrap().to_path_buf())
+            .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |base| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(example.replace("BASE", base))
+            .current_dir(repo)
+            .env("PATH", &path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap()
+    };
+    expect_ok(
+        run("HEAD^"),
+        "1\tnew\tinput:new.txt\n1\told\tinput:old.txt\n2\tpackage\tdependency:new\n",
+        "",
+    );
+    expect_ok(run("HEAD"), "", "");
+    let bad = run("missing-revision");
+    assert!(!bad.status.success(), "{bad:?}");
+    assert!(bad.stdout.is_empty(), "{bad:?}");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("missing-revision"),
+        "{bad:?}"
+    );
 }
